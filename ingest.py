@@ -3,6 +3,7 @@ from pathlib import Path
 import chromadb
 from dotenv import load_dotenv
 from google import genai
+from pypdf import PdfReader
 
 load_dotenv()
 
@@ -12,16 +13,29 @@ COLLECTION_NAME = "my_docs"
 
 
 def chunk_text(text: str, chunk_size: int = 400, overlap: int = 60) -> list[str]:
-    """Slice big text into overlapping index cards so sentences don't get lost."""
     chunks = []
     start = 0
     while start < len(text):
-        end = start + chunk_size
-        piece = text[start:end].strip()
+        piece = text[start : start + chunk_size].strip()
         if piece:
             chunks.append(piece)
         start += max(1, chunk_size - overlap)
     return chunks
+
+
+def extract_segments(file_path: Path) -> list[tuple[str, str]]:
+    """Returns a list of (source_label, text) pairs."""
+    if file_path.suffix.lower() == ".pdf":
+        reader = PdfReader(str(file_path))
+        segments = []
+        for page_num, page in enumerate(reader.pages, start=1):
+            text = (page.extract_text() or "").strip()
+            if text:
+                segments.append((f"{file_path} (page {page_num})", text))
+        return segments
+
+    raw = file_path.read_text(encoding="utf-8", errors="ignore").strip()
+    return [(str(file_path), raw)] if raw else []
 
 
 def main() -> None:
@@ -32,7 +46,6 @@ def main() -> None:
     client = genai.Client(api_key=api_key)
     chroma = chromadb.PersistentClient(path=DB_DIR)
 
-    # Start fresh so re-running doesn't duplicate cards
     try:
         chroma.delete_collection(COLLECTION_NAME)
     except Exception:
@@ -40,24 +53,26 @@ def main() -> None:
     collection = chroma.create_collection(name=COLLECTION_NAME)
 
     ids, documents, embeddings, metadatas = [], [], [], []
-    files = list(DOCS_DIR.rglob("*.txt")) + list(DOCS_DIR.rglob("*.md"))
+    files = (
+        list(DOCS_DIR.rglob("*.txt"))
+        + list(DOCS_DIR.rglob("*.md"))
+        + list(DOCS_DIR.rglob("*.pdf"))
+    )
 
     for file_path in files:
-        raw = file_path.read_text(encoding="utf-8", errors="ignore")
-        for idx, chunk in enumerate(chunk_text(raw)):
-            resp = client.models.embed_content(
-                model="gemini-embedding-001",
-                contents=chunk,
-            )
-            vector = resp.embeddings[0].values
-
-            ids.append(f"{file_path.name}-{idx}")
-            documents.append(chunk)
-            embeddings.append(vector)
-            metadatas.append({"source": str(file_path)})
+        for source_label, text in extract_segments(file_path):
+            for idx, chunk in enumerate(chunk_text(text)):
+                resp = client.models.embed_content(
+                    model="gemini-embedding-001",
+                    contents=chunk,
+                )
+                ids.append(f"{source_label}-{idx}")
+                documents.append(chunk)
+                embeddings.append(resp.embeddings[0].values)
+                metadatas.append({"source": source_label})
 
     if not documents:
-        print("No .txt or .md files found in docs/. Add some and run again.")
+        print("No .txt, .md, or .pdf files found in docs/.")
         return
 
     collection.add(
