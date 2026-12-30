@@ -4,6 +4,7 @@ import chromadb
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
+from pypdf import PdfReader
 
 load_dotenv()
 
@@ -31,6 +32,21 @@ def chunk_text(text: str, chunk_size: int = 400, overlap: int = 60) -> list[str]
     return chunks
 
 
+def extract_segments(file_path: Path) -> list[tuple[str, str]]:
+    """Extract searchable text, labeling PDF text with its page number."""
+    if file_path.suffix.lower() == ".pdf":
+        reader = PdfReader(str(file_path))
+        segments = []
+        for page_num, page in enumerate(reader.pages, start=1):
+            text = (page.extract_text() or "").strip()
+            if text:
+                segments.append((f"{file_path} (page {page_num})", text))
+        return segments
+
+    text = file_path.read_text(encoding="utf-8", errors="ignore").strip()
+    return [(str(file_path), text)] if text else []
+
+
 def run_ingest(client: genai.Client) -> tuple[int, int]:
     chroma = chromadb.PersistentClient(path=DB_DIR)
     try:
@@ -40,19 +56,19 @@ def run_ingest(client: genai.Client) -> tuple[int, int]:
     collection = chroma.create_collection(name=COLLECTION_NAME)
 
     ids, documents, embeddings, metadatas = [], [], [], []
-    files = list(DOCS_DIR.rglob("*.txt")) + list(DOCS_DIR.rglob("*.md"))
+    files = list(DOCS_DIR.rglob("*.txt")) + list(DOCS_DIR.rglob("*.md")) + list(DOCS_DIR.rglob("*.pdf"))
 
     for file_path in files:
-        raw = file_path.read_text(encoding="utf-8", errors="ignore")
-        for idx, chunk in enumerate(chunk_text(raw)):
-            resp = client.models.embed_content(
-                model="gemini-embedding-001",
-                contents=chunk,
-            )
-            ids.append(f"{file_path.as_posix()}-{idx}")
-            documents.append(chunk)
-            embeddings.append(resp.embeddings[0].values)
-            metadatas.append({"source": str(file_path)})
+        for source_label, text in extract_segments(file_path):
+            for idx, chunk in enumerate(chunk_text(text)):
+                resp = client.models.embed_content(
+                    model="gemini-embedding-001",
+                    contents=chunk,
+                )
+                ids.append(f"{source_label}-{idx}")
+                documents.append(chunk)
+                embeddings.append(resp.embeddings[0].values)
+                metadatas.append({"source": source_label})
 
     if documents:
         collection.add(
@@ -107,12 +123,16 @@ client = get_client()
 
 with st.sidebar:
     st.header("Documents")
-    files = list(DOCS_DIR.rglob("*.txt")) + list(DOCS_DIR.rglob("*.md"))
+    files = (
+        list(DOCS_DIR.rglob("*.txt"))
+        + list(DOCS_DIR.rglob("*.md"))
+        + list(DOCS_DIR.rglob("*.pdf"))
+    )
     if files:
         for f in files:
             st.text(f"• {f.as_posix()}")
     else:
-        st.info("No .txt or .md files found in docs/.")
+        st.info("No .txt, .md, or .pdf files found in docs/.")
 
     if st.button("Re-ingest documents", use_container_width=True):
         with st.spinner("Packing index cards into chroma_db/..."):
